@@ -1,0 +1,38 @@
+# Clinical data and derived patient-level artifacts
+labels.csv
+*.xlsx
+*.xls
+*.nrrd
+*.nhdr
+*.nii
+*.nii.gz
+manifest*.csv
+*manifest*.json
+predictions/
+patient_level/
+
+# Training artifacts
+cache/
+runs/
+outputs/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.jsonl
+*.log
+
+# Local environments and Python artifacts
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store

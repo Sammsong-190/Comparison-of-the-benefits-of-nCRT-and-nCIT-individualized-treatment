@@ -1,0 +1,78 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from escc_ai.nrrd import geometry_signature, read_nrrd, spacing_xyz
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--manifest", required=True)
+    parser.add_argument("--output-csv", required=True)
+    parser.add_argument("--output-summary", required=True)
+    args = parser.parse_args()
+    results = []
+    with Path(args.manifest).open(encoding="utf-8", newline="") as handle:
+        for index, row in enumerate(csv.DictReader(handle), start=1):
+            result = {"patient_id": row["patient_id"], "split": row["split"], "status": "PASS", "issues": ""}
+            issues = []
+            image, image_header = read_nrrd(row["image_file"])
+            mask, mask_header = read_nrrd(row["seg_file"])
+            if image.shape != mask.shape or geometry_signature(image_header)[:2] != geometry_signature(mask_header)[:2]:
+                issues.append("geometry_mismatch")
+            mask_bool = mask > 0
+            voxel_volume_ml = np.prod(spacing_xyz(image_header)) / 1000.0
+            volume_ml = float(mask_bool.sum() * voxel_volume_ml)
+            z_count = int(mask_bool.reshape(mask_bool.shape[0], -1).any(axis=1).sum())
+            sampled = image[::4, ::8, ::8].astype(np.float32)
+            q01, q50, q99 = np.quantile(sampled, [0.01, 0.50, 0.99]).tolist()
+            result.update({
+                "shape": "x".join(str(value) for value in image.shape),
+                "spacing_xyz": "x".join(f"{value:.4f}" for value in spacing_xyz(image_header)),
+                "image_type": image_header.get("type", ""),
+                "mask_volume_ml": f"{volume_ml:.3f}",
+                "mask_slice_count": str(z_count),
+                "sample_q01": f"{q01:.2f}",
+                "sample_q50": f"{q50:.2f}",
+                "sample_q99": f"{q99:.2f}",
+            })
+            if volume_ml < 0.5:
+                issues.append("tiny_mask")
+            if volume_ml > 500:
+                issues.append("large_mask")
+            if z_count == 0:
+                issues.append("empty_mask")
+            if abs(spacing_xyz(image_header)[2] - 5.0) > 0.5:
+                issues.append("unexpected_z_spacing")
+            if issues:
+                result["status"] = "REVIEW"
+            result["issues"] = ";".join(issues)
+            results.append(result)
+            if index % 25 == 0 or index == 1:
+                print(f"checked {index}")
+    fields = list(results[0])
+    with Path(args.output_csv).open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(results)
+    summary = {
+        "n": len(results),
+        "pass": sum(row["status"] == "PASS" for row in results),
+        "review": sum(row["status"] == "REVIEW" for row in results),
+        "issues": {issue: sum(issue in row["issues"].split(";") for row in results) for issue in sorted({i for row in results for i in row["issues"].split(";") if i})},
+    }
+    Path(args.output_summary).write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(summary, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
