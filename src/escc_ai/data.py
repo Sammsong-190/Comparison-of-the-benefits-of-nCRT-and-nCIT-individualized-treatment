@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import csv
+import json
 import random
 from pathlib import Path
 
 import torch
 from torch.utils.data import Dataset
+
+from escc_ai.preprocess import CACHE_PROTOCOL
+
+
+def cache_settings(rows: list[dict[str, str]]) -> dict:
+    settings = {row.get('cache_settings', '') for row in rows}
+    if len(settings) != 1 or '' in settings:
+        raise ValueError('Mixed or missing cache settings. Prepare one consistent cache per run.')
+    return json.loads(settings.pop())
 
 
 def validate_patient_rows(rows: list[dict[str, str]], context: str) -> None:
@@ -78,6 +88,7 @@ class PatientCacheDataset(Dataset):
             raise ValueError("Provide either rows or both manifest_csv and split")
         if not self.rows:
             raise ValueError("Dataset is empty")
+        self.settings = cache_settings(self.rows)
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -86,7 +97,9 @@ class PatientCacheDataset(Dataset):
         row = self.rows[index]
         cache_path = Path(row["cache_file"])
         payload = torch.load(cache_path, map_location="cpu", weights_only=False)
-        if payload.get("patient_id") != row["patient_id"] or "audit" not in payload:
+        if (payload.get("patient_id") != row["patient_id"] or row.get('cache_protocol') != CACHE_PROTOCOL
+                or payload.get('audit', {}).get('cache_protocol') != CACHE_PROTOCOL
+                or payload['audit'].get('settings') != self.settings):
             raise ValueError(f"Mismatched or legacy cache for {row['patient_id']}; rebuild using prepare_cache.py")
         yp_t0 = float(row["ypT0"])
         yp_n0 = float(row["ypN0"])

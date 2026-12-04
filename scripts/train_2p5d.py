@@ -17,8 +17,9 @@ from torch.utils.data import DataLoader
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from escc_ai.data import PatientCacheDataset, collate_patients, load_manifest_rows, stratified_development_split
+from escc_ai.data import PatientCacheDataset, cache_settings, collate_patients, load_manifest_rows, stratified_development_split
 from escc_ai.model import PatientModel
+from escc_ai.preprocess import CACHE_PROTOCOL
 from escc_ai.frozen import freeze_operating_point, score_rows
 
 
@@ -104,9 +105,11 @@ def run_epoch(
             main_loss = criteria["ypT0N0"](output["ypT0N0_logit"], targets["ypT0N0"])
             ypt0_loss = criteria["ypT0"](output["ypT0_logit"], targets["ypT0"])
             ypn0_loss = criteria["ypN0"](output["ypN0_logit"], targets["ypN0"])
-            contrastive_loss, batch_pairs = supervised_contrastive_loss(
-                output["supcon_projection"], patterns, temperature=supcon_temperature
-            )
+            contrastive_loss, batch_pairs = main_loss.new_zeros(()), 0
+            if supcon_lambda > 0:
+                contrastive_loss, batch_pairs = supervised_contrastive_loss(
+                    output["supcon_projection"], patterns, temperature=supcon_temperature
+                )
             loss = main_loss + 0.25 * ypt0_loss + 0.25 * ypn0_loss + supcon_lambda * contrastive_loss
             if training:
                 optimizer.zero_grad(set_to_none=True)
@@ -157,17 +160,22 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--backbone-lr", type=float, help="Defaults to one quarter of --lr for pretrained weights, or --lr for a random baseline")
     parser.add_argument("--seed", type=int, default=20261202)
     parser.add_argument("--internal-valid-fraction", type=float, default=0.2)
     parser.add_argument("--calibration-fraction", type=float, help="Optional prespecified development holdout for calibration")
     parser.add_argument("--internal-split-seed", type=int, default=20261202)
-    parser.add_argument("--pretrained-backbone", action="store_true")
+    weight_source = parser.add_mutually_exclusive_group()
+    weight_source.add_argument("--pretrained-backbone", action="store_true")
+    weight_source.add_argument("--backbone-weights", help="Local torchvision ResNet-18 state dict")
     parser.add_argument("--no-freeze-early-stages", action="store_true")
     parser.add_argument("--supcon", action="store_true")
     parser.add_argument("--supcon-lambda", type=float, default=0.05)
     parser.add_argument("--supcon-temperature", type=float, default=0.1)
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
+    if not (args.pretrained_backbone or args.backbone_weights or args.no_freeze_early_stages):
+        parser.error('Provide --backbone-weights or --pretrained-backbone, or explicitly select --no-freeze-early-stages for a random baseline')
     if not 0.0 <= args.supcon_lambda <= 0.10:
         raise ValueError("supcon-lambda must be between 0 and 0.10")
 
@@ -180,6 +188,7 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     development_rows = load_manifest_rows(manifest_path, "development", primary_only=True)
+    settings = cache_settings(development_rows)
     if args.smoke or args.calibration_fraction is None:
         fitting_rows, calibration_rows = development_rows, []
     else:
@@ -200,11 +209,19 @@ def main() -> None:
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, **loader_kwargs)
     internal_loader = DataLoader(internal_set, batch_size=args.batch_size, shuffle=False, **loader_kwargs)
 
-    model = PatientModel(pretrained_backbone=args.pretrained_backbone).to(device)
+    model = PatientModel(pretrained_backbone=args.pretrained_backbone, backbone_weights=args.backbone_weights).to(device)
     if not args.no_freeze_early_stages:
         model.freeze_early_stages()
+    backbone_lr = args.backbone_lr
+    if backbone_lr is None:
+        backbone_lr = args.lr / 4 if model.backbone.has_initial_weights else args.lr
+    if min(backbone_lr, args.lr) <= 0:
+        raise ValueError('Learning rates must be positive')
     optimizer = torch.optim.AdamW(
-        [parameter for parameter in model.parameters() if parameter.requires_grad],
+        [{'name': 'heads', 'params': [parameter for name, parameter in model.named_parameters()
+                                     if parameter.requires_grad and not name.startswith('backbone.')]},
+         {'name': 'backbone', 'params': [parameter for parameter in model.backbone.parameters()
+                                         if parameter.requires_grad], 'lr': backbone_lr}],
         lr=args.lr,
         weight_decay=1e-4,
     )
@@ -220,14 +237,18 @@ def main() -> None:
         "n_train": len(train_rows),
         "n_internal_validation": len(internal_rows),
         "n_calibration": len(calibration_rows),
+        "learning_rates": {group['name']: group['lr'] for group in optimizer.param_groups},
         "primary_only": True,
         "time_validation_policy": "separate_frozen_evaluation_only",
-        "loss_weights": {"ypT0N0": 1.0, "ypT0": 0.25, "ypN0": 0.25, "supcon": args.supcon_lambda},
+        "backbone_weights_sha256": _sha256(Path(args.backbone_weights)) if args.backbone_weights else None,
+        "loss_weights": {"ypT0N0": 1.0, "ypT0": 0.25, "ypN0": 0.25, "supcon": args.supcon_lambda if args.supcon else 0.0},
         "input_protocol": {
-            "xy_spacing_mm": 1.0,
+            "cache_protocol": CACHE_PROTOCOL,
+            "settings": settings,
+            "xy_spacing_mm": settings['xy_spacing_mm'],
             "z_spacing_policy": "native_approximately_5mm",
             "channels": "previous_central_next_axial_slice",
-            "in_plane_peritumoral_expansion_mm": 3.0,
+            "in_plane_peritumoral_expansion_mm": settings['radius_mm'],
             "z_axis_sensitivity": "plus_minus_one_native_slice",
         },
     }

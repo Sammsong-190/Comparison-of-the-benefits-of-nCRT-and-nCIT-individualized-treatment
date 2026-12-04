@@ -7,15 +7,21 @@ from torch import nn
 class ResNet18Backbone(nn.Module):
     """2D ResNet-18 with explicit layer4 access for Grad-CAM."""
 
-    def __init__(self, in_channels: int = 3, pretrained: bool = False):
+    def __init__(self, in_channels: int = 3, pretrained: bool = False, backbone_weights: str | None = None):
         super().__init__()
         try:
             from torchvision.models import ResNet18_Weights, resnet18
         except Exception as exc:
             raise RuntimeError("torchvision is required for the 2.5D ResNet-18 backbone") from exc
 
+        if pretrained and backbone_weights:
+            raise ValueError('Choose either torchvision weights or a local ResNet-18 state dict')
         weights = ResNet18_Weights.DEFAULT if pretrained else None
         model = resnet18(weights=weights)
+        if backbone_weights:
+            model.load_state_dict(torch.load(backbone_weights, map_location='cpu', weights_only=True), strict=True)
+        self.has_initial_weights = pretrained or bool(backbone_weights)
+        self.early_stages_frozen = False
         old_conv = model.conv1
         model.conv1 = nn.Conv2d(
             in_channels,
@@ -25,7 +31,7 @@ class ResNet18Backbone(nn.Module):
             padding=3,
             bias=False,
         )
-        if pretrained:
+        if self.has_initial_weights:
             with torch.no_grad():
                 model.conv1.weight.copy_(old_conv.weight.mean(dim=1, keepdim=True).repeat(1, in_channels, 1, 1))
 
@@ -51,9 +57,20 @@ class ResNet18Backbone(nn.Module):
         return pooled
 
     def freeze_early_stages(self) -> None:
+        if not self.has_initial_weights:
+            raise ValueError('Freezing randomly initialized stages is disabled. Supply pretrained weights or train all stages.')
+        self.early_stages_frozen = True
         for module in (self.conv1, self.bn1, self.layer1, self.layer2):
             for parameter in module.parameters():
                 parameter.requires_grad = False
+            module.eval()
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if self.early_stages_frozen:
+            for module in (self.conv1, self.bn1, self.layer1, self.layer2):
+                module.eval()
+        return self
 
 
 class AttentionMIL(nn.Module):
@@ -77,9 +94,10 @@ class PatientModel(nn.Module):
         pretrained_backbone: bool = False,
         embedding_dim: int = 256,
         clinical_dim: int | None = None,
+        backbone_weights: str | None = None,
     ):
         super().__init__()
-        self.backbone = ResNet18Backbone(in_channels=3, pretrained=pretrained_backbone)
+        self.backbone = ResNet18Backbone(in_channels=3, pretrained=pretrained_backbone, backbone_weights=backbone_weights)
         self.projection = nn.Sequential(
             nn.Linear(512, embedding_dim),
             nn.ReLU(inplace=True),
@@ -121,14 +139,17 @@ class PatientModel(nn.Module):
         clinical_features: torch.Tensor | None = None,
         return_layer4: bool = False,
     ) -> dict[str, torch.Tensor]:
-        batch, slices, channels, height, width = x.shape
-        flat = x.reshape(batch * slices, channels, height, width).float()
+        batch, slices = x.shape[:2]
+        if valid.shape != (batch, slices) or valid.dtype != torch.bool or not valid.any(dim=1).all():
+            raise ValueError('Each patient must have at least one valid slice and a boolean [B, S] mask')
+        flat = x[valid].float()
         if return_layer4:
             slice_features, layer4_features = self.encode_slices(flat, return_layer4=True)
         else:
             slice_features = self.encode_slices(flat)
-        slice_features = slice_features.reshape(batch, slices, -1)
-        pooled, attention = self.mil(slice_features, valid)
+        padded_features = slice_features.new_zeros(batch, slices, slice_features.size(-1))
+        padded_features[valid] = slice_features
+        pooled, attention = self.mil(padded_features, valid)
 
         result = {
             "ct_embedding_preclinical": pooled,
@@ -155,4 +176,5 @@ class PatientModel(nn.Module):
         )
         if return_layer4:
             result["layer4_features"] = layer4_features
+            result["layer4_patient_slice_indices"] = valid.nonzero(as_tuple=False)
         return result

@@ -21,6 +21,10 @@ def main() -> None:
     parser.add_argument("--adjudications", help="Local signed CSV: patient_id,final_ypT_stage,final_ypN_stage,pathology_review_id")
     args = parser.parse_args()
     rows = build_manifest(args.labels_csv, args.image_dir, args.cutoff, args.adjudications)
+    missing = [f"{row['patient_id']} ({key})" for row in rows for key in ('image_file', 'seg_file')
+               if not Path(row[key]).is_file()]
+    if missing:
+        raise FileNotFoundError('Missing NRRD files: ' + ', '.join(missing))
     cache_dir = Path(args.cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     for row in rows:

@@ -34,12 +34,11 @@ def _stage(row: dict[str, str], keys: tuple[str, ...]) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _date(row: dict[str, str], key: str) -> dt.date | None:
-    value = _text(row, key)
-    try:
-        return dt.date.fromisoformat(value[:10])
-    except ValueError:
-        return None
+def _patient_id(value: str) -> str:
+    match = re.fullmatch(r'(\d+)(?:\.0+)?', value.strip(), flags=re.ASCII)
+    if not match or int(match[1]) == 0:
+        raise ValueError(f'Invalid Zhejiang patient ID: {value!r}')
+    return str(int(match[1])).zfill(3)
 
 
 def _date_from_keys(row: dict[str, str], keys: tuple[str, ...]) -> dt.date | None:
@@ -47,10 +46,17 @@ def _date_from_keys(row: dict[str, str], keys: tuple[str, ...]) -> dt.date | Non
         value = _text(row, key)
         if not value:
             continue
-        try:
-            return dt.date.fromisoformat(value[:10])
-        except ValueError:
-            continue
+        match = re.fullmatch(r'(\d{8}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})(?:[ T](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?))?', value)
+        if not match:
+            raise ValueError(f'Unrecognized date in {key}: {value!r}')
+        if match[2]:
+            dt.time.fromisoformat(match[2])
+        for date_format in ('%Y-%m-%d', '%Y/%m/%d', '%Y.%m.%d', '%Y%m%d'):
+            try:
+                return dt.datetime.strptime(match[1], date_format).date()
+            except ValueError:
+                pass
+        raise ValueError(f'Unrecognized date in {key}: {value!r}')
     return None
 
 
@@ -85,19 +91,25 @@ def build_manifest(labels_csv: str | Path, image_dir: str | Path, cutoff: str,
     if adjudications:
         with Path(adjudications).open(encoding="utf-8-sig", newline="") as handle:
             for review in csv.DictReader(handle):
-                identifier = review["patient_id"].strip().zfill(3)
+                identifier = _patient_id(review["patient_id"])
                 if identifier in reviews or identifier == "000":
                     raise ValueError(f"Duplicate or missing adjudication ID: {identifier}")
                 reviews[identifier] = review
     with Path(labels_csv).open(encoding="utf-8-sig", newline="") as handle:
         for source_row_number, source in enumerate(csv.DictReader(handle), start=2):
-            patient_id = _first_text(source, ("脱敏ID", "patient_id", "ID", "病例号")).zfill(3)
-            if not patient_id or patient_id == "000":
-                raise ValueError(f"Missing patient identifier at source row {source_row_number}")
+            patient_id = _patient_id(_first_text(source, ("脱敏ID", "patient_id", "ID", "病例号")))
             if patient_id in seen:
                 raise ValueError(f"Duplicate patient ID: {patient_id}")
             seen.add(patient_id)
             start_date = _date_from_keys(source, ("新辅助治疗开始时间", "treatment_start", "治疗开始时间"))
+            if start_date is None:
+                raise ValueError(f'Missing treatment-start date at source row {source_row_number} ({patient_id})')
+            ct_date = _date_from_keys(source, ('baseline_ct_date', '基线CT日期'))
+            surgery_date = _date_from_keys(source, ('surgery_date', '手术日期', '手术时间'))
+            if ct_date and ct_date >= start_date:
+                raise ValueError(f'Baseline CT must precede treatment at day resolution; review {patient_id}')
+            if surgery_date and surgery_date <= start_date:
+                raise ValueError(f'Surgery must follow treatment start; review {patient_id}')
             yp_t = _stage(source, ("ypT_stage", "ypT", "ypT分期", "术后T分期"))
             yp_n = _stage(source, ("ypN_stage", "ypN", "ypN分期", "术后N分期"))
             c_n = _stage(source, ("cN", "cN_stage", "临床N分期"))
@@ -138,6 +150,9 @@ def build_manifest(labels_csv: str | Path, image_dir: str | Path, cutoff: str,
                 "seg_file": str(image_dir / f"{patient_id}_seg.nrrd"),
                 "historical_group": _first_text(source, ("group", "historical_group")),
                 "treatment_start": start_date.isoformat() if start_date else "",
+                "baseline_ct_date": ct_date.isoformat() if ct_date else "",
+                "surgery_date": surgery_date.isoformat() if surgery_date else "",
+                "date_chain_status": "complete" if ct_date and surgery_date else "incomplete",
                 "split": split,
                 "ypT_stage": "" if yp_t is None else str(yp_t),
                 "ypN_stage": "" if yp_n is None else str(yp_n),

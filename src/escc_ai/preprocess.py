@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 
 TARGET_SPACING_XY_MM = 1.0
+CACHE_PROTOCOL = 'box_ct_patient_square_v3'
 
 
 def resample_in_plane(
@@ -90,8 +91,9 @@ def _square_crop_bounds(mask: np.ndarray, spacing_xy: tuple[float, float], min_s
     min_width = max(1, int(math.ceil(min_side_mm / dx)))
     y0, y1 = int(ys.min()), int(ys.max()) + 1
     x0, x1 = int(xs.min()), int(xs.max()) + 1
-    height = max(y1 - y0, min_height)
-    width = max(x1 - x0, min_width)
+    side_mm = max((y1 - y0) * dy, (x1 - x0) * dx, min_side_mm)
+    height = max(min_height, int(math.ceil(side_mm / dy)))
+    width = max(min_width, int(math.ceil(side_mm / dx)))
     cy = 0.5 * (y0 + y1)
     cx = 0.5 * (x0 + x1)
     y0 = int(round(cy - height / 2))
@@ -120,7 +122,10 @@ def make_patient_cache(
     max_slices: int = 16,
     target_spacing_xy_mm: float = TARGET_SPACING_XY_MM,
     excluded_anatomy: np.ndarray | None = None,
+    window: str = 'wide',
 ) -> dict:
+    if window not in ('wide', 'soft'):
+        raise ValueError('Expected wide or soft CT window')
     if not np.isfinite(spacing_xyz).all() or min(spacing_xyz) <= 0 or abs(spacing_xyz[2] - 5) > 0.5:
         raise ValueError("Expected an approved axial 5 mm grid; aggregate thin slices upstream")
     if excluded_anatomy is not None and (excluded_anatomy.shape != image_zyx.shape or
@@ -147,6 +152,11 @@ def make_patient_cache(
     slice_indices = np.flatnonzero(mask_zyx.reshape(mask_zyx.shape[0], -1).any(axis=1))
     if len(slice_indices) == 0:
         raise ValueError("The segmentation is empty")
+    lesion_slice_count = len(slice_indices)
+    if max_slices < 1:
+        raise ValueError('max_slices must be positive')
+    expanded_footprint = dilate_in_plane(mask_zyx.any(axis=0), spacing_xy, radius_mm)
+    bounds = _square_crop_bounds(expanded_footprint, spacing_xy, min_crop_mm)
     if len(slice_indices) > max_slices:
         positions = np.linspace(0, len(slice_indices) - 1, max_slices).round().astype(int)
         slice_indices = slice_indices[positions]
@@ -159,15 +169,16 @@ def make_patient_cache(
         qc_masks["ring"] = ring
     projected = {key: [] for key in qc_masks}
     for z in slice_indices:
-        expanded = dilate_in_plane(mask_zyx[z], spacing_xy, radius_mm)
-        bounds = _square_crop_bounds(expanded, spacing_xy, min_crop_mm)
         channels = []
         neighbors = [int(max(0, z - 1)), int(z), int(min(image_zyx.shape[0] - 1, z + 1))]
         neighbors_per_slice.append(neighbors)
         boxes.append(list(bounds))
         for neighbor in neighbors:
             cropped = _crop_with_edge_pad(image_zyx[neighbor].astype(np.float32), bounds)
-            cropped = np.clip(cropped, -1000.0, 1000.0) / 1000.0
+            if window == 'wide':
+                cropped = np.clip(cropped, -1000.0, 1000.0) / 1000.0
+            else:
+                cropped = (np.clip(cropped, -160.0, 240.0) - 40.0) / 200.0
             channels.append(cropped)
         tensor = torch.from_numpy(np.stack(channels, axis=0)).unsqueeze(0)
         tensor = F.interpolate(tensor, size=(output_size, output_size), mode="bilinear", align_corners=False)
@@ -181,7 +192,10 @@ def make_patient_cache(
         "x": tensor,
         "qc_input_masks": {key: torch.stack(values) for key, values in projected.items()},
         "qc_grid_masks_packbits": {key: torch.from_numpy(np.packbits(value, axis=-1)) for key, value in qc_masks.items()},
-        "audit": {"selected_z": slice_indices.tolist(), "channel_z": neighbors_per_slice, "boxes_y0_y1_x0_x1": boxes,
+        "audit": {"cache_protocol": CACHE_PROTOCOL, "lesion_slice_count": lesion_slice_count,
+                  "settings": {"window": window, "max_slices": max_slices, "output_size": output_size,
+                               "xy_spacing_mm": target_spacing_xy_mm, "radius_mm": radius_mm, "min_crop_mm": min_crop_mm},
+                  "max_slices": max_slices, "selected_z": slice_indices.tolist(), "channel_z": neighbors_per_slice, "boxes_y0_y1_x0_x1": boxes,
                   "grid_shape_zyx": list(mask_zyx.shape), "grid_spacing_xyz": list(normalized_spacing_xyz),
                   "input_shape": list(tensor.shape), "input_dtype": str(tensor.dtype),
                   "input_sha256": hashlib.sha256(tensor.numpy().tobytes(order="C")).hexdigest(),

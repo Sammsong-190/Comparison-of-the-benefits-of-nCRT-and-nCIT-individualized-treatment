@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from escc_ai.nrrd import read_nrrd, require_same_grid, spacing_xyz
-from escc_ai.preprocess import TARGET_SPACING_XY_MM, make_patient_cache
+from escc_ai.preprocess import CACHE_PROTOCOL, TARGET_SPACING_XY_MM, make_patient_cache
 
 
 def main() -> None:
@@ -23,6 +23,7 @@ def main() -> None:
     parser.add_argument("--min-crop-mm", type=float, default=64.0)
     parser.add_argument("--output-size", type=int, default=224)
     parser.add_argument("--max-slices", type=int, default=16)
+    parser.add_argument('--window', choices=('wide', 'soft'), default='wide')
     parser.add_argument("--target-spacing-xy-mm", type=float, default=TARGET_SPACING_XY_MM)
     args = parser.parse_args()
     rows = []
@@ -50,6 +51,7 @@ def main() -> None:
                 max_slices=args.max_slices,
                 target_spacing_xy_mm=args.target_spacing_xy_mm,
                 excluded_anatomy=exclusion,
+                window=args.window,
             )
             cache_path = Path(row["cache_file"])
             cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -67,11 +69,12 @@ def main() -> None:
             row["spacing_y"] = f"{spacing[1]:.6f}"
             row["spacing_z"] = f"{spacing[2]:.6f}"
             row["normalized_spacing_xy"] = f"{args.target_spacing_xy_mm:.6f}"
-            row["cache_protocol"] = "box_ct_qc_masks_v2"
+            row["cache_protocol"] = CACHE_PROTOCOL
+            row['cache_settings'] = json.dumps(audit['settings'], sort_keys=True)
             rows.append(row)
             if index % 25 == 0 or index == 1:
                 print(f"cached {index}")
-    for field in ["n_slices", "spacing_x", "spacing_y", "spacing_z", "normalized_spacing_xy", "cache_protocol", "geometry_audit"]:
+    for field in ["n_slices", "spacing_x", "spacing_y", "spacing_z", "normalized_spacing_xy", "cache_protocol", "cache_settings", "geometry_audit"]:
         if field not in fields:
             fields.append(field)
     with Path(args.output_manifest).open("w", encoding="utf-8", newline="") as handle:
