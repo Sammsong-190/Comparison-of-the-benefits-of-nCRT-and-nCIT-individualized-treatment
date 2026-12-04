@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from escc_ai.data import PatientCacheDataset, collate_patients, load_manifest_rows, stratified_development_split
 from escc_ai.model import PatientModel
+from escc_ai.frozen import freeze_operating_point, score_rows
 
 
 def seed_everything(seed: int) -> None:
@@ -158,6 +159,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--seed", type=int, default=20261202)
     parser.add_argument("--internal-valid-fraction", type=float, default=0.2)
+    parser.add_argument("--calibration-fraction", type=float, help="Optional prespecified development holdout for calibration")
     parser.add_argument("--internal-split-seed", type=int, default=20261202)
     parser.add_argument("--pretrained-backbone", action="store_true")
     parser.add_argument("--no-freeze-early-stages", action="store_true")
@@ -172,19 +174,24 @@ def main() -> None:
     seed_everything(args.seed)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    if any(output_dir.iterdir()):
+        raise ValueError('Use a new empty run directory to avoid mixing frozen artifacts')
     manifest_path = Path(args.manifest)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     development_rows = load_manifest_rows(manifest_path, "development", primary_only=True)
-    time_validation_rows = load_manifest_rows(manifest_path, "time_validation", primary_only=True)
+    if args.smoke or args.calibration_fraction is None:
+        fitting_rows, calibration_rows = development_rows, []
+    else:
+        fitting_rows, calibration_rows = stratified_development_split(
+            development_rows, args.calibration_fraction, args.internal_split_seed + 1)
     train_rows, internal_rows = stratified_development_split(
-        development_rows,
+        fitting_rows,
         valid_fraction=args.internal_valid_fraction,
         seed=args.internal_split_seed,
     )
     train_set = PatientCacheDataset(rows=train_rows)
     internal_set = PatientCacheDataset(rows=internal_rows)
-    time_validation_set = PatientCacheDataset(rows=time_validation_rows)
     loader_kwargs = {
         "num_workers": args.workers,
         "pin_memory": device.type == "cuda",
@@ -192,7 +199,6 @@ def main() -> None:
     }
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, **loader_kwargs)
     internal_loader = DataLoader(internal_set, batch_size=args.batch_size, shuffle=False, **loader_kwargs)
-    time_validation_loader = DataLoader(time_validation_set, batch_size=args.batch_size, shuffle=False, **loader_kwargs)
 
     model = PatientModel(pretrained_backbone=args.pretrained_backbone).to(device)
     if not args.no_freeze_early_stages:
@@ -209,13 +215,13 @@ def main() -> None:
     config = {
         "args": vars(args),
         "device": str(device),
-        "manifest_sha256": _sha256(manifest_path),
+        "development_rows_sha256": hashlib.sha256(json.dumps(development_rows, sort_keys=True).encode()).hexdigest(),
         "n_development": len(development_rows),
         "n_train": len(train_rows),
         "n_internal_validation": len(internal_rows),
-        "n_time_validation": len(time_validation_rows),
+        "n_calibration": len(calibration_rows),
         "primary_only": True,
-        "time_validation_policy": "single_final_evaluation_after_checkpoint_freeze",
+        "time_validation_policy": "separate_frozen_evaluation_only",
         "loss_weights": {"ypT0N0": 1.0, "ypT0": 0.25, "ypN0": 0.25, "supcon": args.supcon_lambda},
         "input_protocol": {
             "xy_spacing_mm": 1.0,
@@ -275,19 +281,17 @@ def main() -> None:
             )
 
     _save_json(output_dir / "history.json", history)
+    if not calibration_rows:
+        return
     checkpoint = torch.load(output_dir / "best.pt", map_location=device, weights_only=False)
     model.load_state_dict(checkpoint["model"])
-    final_time_validation = run_epoch(
-        model,
-        time_validation_loader,
-        device,
-        pos_weights,
-        optimizer=None,
-        supcon_lambda=args.supcon_lambda if args.supcon else 0.0,
-        supcon_temperature=args.supcon_temperature,
-    )
-    _save_json(output_dir / "final_time_validation.json", final_time_validation)
-    print(json.dumps({"device": str(device), "final_time_validation": final_time_validation}, ensure_ascii=False))
+    logits = score_rows(model, calibration_rows, device, args.batch_size)
+    release = freeze_operating_point(logits, [row['ypT0N0'] for row in calibration_rows])
+    release.update({'checkpoint_sha256': _sha256(output_dir / 'best.pt'),
+                    'development_ids': [row['patient_id'] for row in development_rows],
+                    'calibration_ids': [row['patient_id'] for row in calibration_rows],
+                    'internal_validation_ids': [row['patient_id'] for row in internal_rows]})
+    _save_json(output_dir / 'frozen.json', release)
 
 
 if __name__ == "__main__":

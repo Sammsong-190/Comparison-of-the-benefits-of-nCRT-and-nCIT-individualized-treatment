@@ -95,3 +95,18 @@ def spacing_xyz(header: dict[str, str]) -> tuple[float, float, float]:
 def geometry_signature(header: dict[str, str]) -> tuple[tuple[int, ...], tuple[float, float, float], str, str]:
     sizes = tuple(int(value) for value in header["sizes"].split())
     return sizes, spacing_xyz(header), header.get("space", ""), header.get("space origin", "")
+
+
+def require_same_grid(reference: dict[str, str], candidate: dict[str, str]) -> None:
+    for key in ("space", "sizes"):
+        if not reference.get(key) or reference[key].lower().split() != candidate.get(key, "").lower().split():
+            raise ValueError(f"NRRD grid mismatch: {key}")
+    for key, count in (("space origin", 1), ("space directions", 3)):
+        def vectors(header):
+            tuples = re.findall(r"\(([^)]+)\)", header.get(key, ""))
+            matrix = np.array([[float(value) for value in entry.split(",")] for entry in tuples])
+            if matrix.shape != (count, 3) or not np.isfinite(matrix).all():
+                raise ValueError(f"Invalid NRRD {key}")
+            return matrix
+        if not np.allclose(vectors(reference), vectors(candidate), rtol=0, atol=1e-4):
+            raise ValueError(f"NRRD grid mismatch: {key}")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import math
 
 import numpy as np
@@ -98,18 +99,18 @@ def _square_crop_bounds(mask: np.ndarray, spacing_xy: tuple[float, float], min_s
     return y0, y0 + height, x0, x0 + width
 
 
-def _crop_with_edge_pad(image: np.ndarray, bounds: tuple[int, int, int, int]) -> np.ndarray:
+def _crop_with_edge_pad(image: np.ndarray, bounds: tuple[int, int, int, int], mode: str = "edge") -> np.ndarray:
     y0, y1, x0, x1 = bounds
     pad_top, pad_bottom = max(0, -y0), max(0, y1 - image.shape[0])
     pad_left, pad_right = max(0, -x0), max(0, x1 - image.shape[1])
     if pad_top or pad_bottom or pad_left or pad_right:
-        image = np.pad(image, ((pad_top, pad_bottom), (pad_left, pad_right)), mode="edge")
+        image = np.pad(image, ((pad_top, pad_bottom), (pad_left, pad_right)), mode=mode)
         y0, y1 = y0 + pad_top, y1 + pad_top
         x0, x1 = x0 + pad_left, x1 + pad_left
     return image[y0:y1, x0:x1]
 
 
-def make_patient_tensor(
+def make_patient_cache(
     image_zyx: np.ndarray,
     mask_zyx: np.ndarray,
     spacing_xyz: tuple[float, float, float],
@@ -118,7 +119,13 @@ def make_patient_tensor(
     output_size: int = 224,
     max_slices: int = 16,
     target_spacing_xy_mm: float = TARGET_SPACING_XY_MM,
-) -> torch.Tensor:
+    excluded_anatomy: np.ndarray | None = None,
+) -> dict:
+    if not np.isfinite(spacing_xyz).all() or min(spacing_xyz) <= 0 or abs(spacing_xyz[2] - 5) > 0.5:
+        raise ValueError("Expected an approved axial 5 mm grid; aggregate thin slices upstream")
+    if excluded_anatomy is not None and (excluded_anatomy.shape != image_zyx.shape or
+                                          not np.isin(excluded_anatomy, (0, 1)).all()):
+        raise ValueError("Anatomy exclusions must be an aligned binary mask (1=exclude)")
     image_zyx, mask_zyx, normalized_spacing_xyz = resample_in_plane(
         image_zyx,
         mask_zyx,
@@ -127,6 +134,16 @@ def make_patient_tensor(
     )
     spacing_xy = (normalized_spacing_xyz[0], normalized_spacing_xyz[1])
     mask_zyx = mask_zyx > 0
+    ring = None
+    raw_voxels = 0
+    if excluded_anatomy is not None:
+        exclusion = torch.from_numpy(excluded_anatomy.astype(np.float32)).unsqueeze(1)
+        excluded = F.interpolate(exclusion, size=mask_zyx.shape[1:], mode="nearest").squeeze(1).bool().numpy()
+        ring = np.zeros_like(mask_zyx)
+        for index in np.flatnonzero(mask_zyx.any(axis=(1, 2))):
+            annulus = dilate_in_plane(mask_zyx[index], spacing_xy, radius_mm) & ~mask_zyx[index]
+            raw_voxels += int(annulus.sum())
+            ring[index] = annulus & ~excluded[index]
     slice_indices = np.flatnonzero(mask_zyx.reshape(mask_zyx.shape[0], -1).any(axis=1))
     if len(slice_indices) == 0:
         raise ValueError("The segmentation is empty")
@@ -135,15 +152,43 @@ def make_patient_tensor(
         slice_indices = slice_indices[positions]
 
     tensors = []
+    boxes = []
+    neighbors_per_slice = []
+    qc_masks = {"core": mask_zyx}
+    if ring is not None:
+        qc_masks["ring"] = ring
+    projected = {key: [] for key in qc_masks}
     for z in slice_indices:
         expanded = dilate_in_plane(mask_zyx[z], spacing_xy, radius_mm)
         bounds = _square_crop_bounds(expanded, spacing_xy, min_crop_mm)
         channels = []
-        for neighbor in (max(0, z - 1), z, min(image_zyx.shape[0] - 1, z + 1)):
+        neighbors = [int(max(0, z - 1)), int(z), int(min(image_zyx.shape[0] - 1, z + 1))]
+        neighbors_per_slice.append(neighbors)
+        boxes.append(list(bounds))
+        for neighbor in neighbors:
             cropped = _crop_with_edge_pad(image_zyx[neighbor].astype(np.float32), bounds)
             cropped = np.clip(cropped, -1000.0, 1000.0) / 1000.0
             channels.append(cropped)
         tensor = torch.from_numpy(np.stack(channels, axis=0)).unsqueeze(0)
         tensor = F.interpolate(tensor, size=(output_size, output_size), mode="bilinear", align_corners=False)
         tensors.append(tensor.squeeze(0).to(torch.float16))
-    return torch.stack(tensors, dim=0)
+        for key, volume in qc_masks.items():
+            crops = np.stack([_crop_with_edge_pad(volume[index], bounds, mode="constant") for index in neighbors])
+            projected[key].append(F.interpolate(torch.from_numpy(crops).float()[None],
+                                  size=(output_size, output_size), mode="nearest-exact")[0].bool())
+    tensor = torch.stack(tensors)
+    return {
+        "x": tensor,
+        "qc_input_masks": {key: torch.stack(values) for key, values in projected.items()},
+        "qc_grid_masks_packbits": {key: torch.from_numpy(np.packbits(value, axis=-1)) for key, value in qc_masks.items()},
+        "audit": {"selected_z": slice_indices.tolist(), "channel_z": neighbors_per_slice, "boxes_y0_y1_x0_x1": boxes,
+                  "grid_shape_zyx": list(mask_zyx.shape), "grid_spacing_xyz": list(normalized_spacing_xyz),
+                  "input_shape": list(tensor.shape), "input_dtype": str(tensor.dtype),
+                  "input_sha256": hashlib.sha256(tensor.numpy().tobytes(order="C")).hexdigest(),
+                  "ring_status": "evaluated" if ring is not None else "missing_anatomy",
+                  "ring_retained_fraction": float(ring.sum()) / raw_voxels if raw_voxels else None},
+    }
+
+
+def make_patient_tensor(*args, **kwargs) -> torch.Tensor:
+    return make_patient_cache(*args, **kwargs)["x"]

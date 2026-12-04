@@ -8,23 +8,30 @@ import torch
 from torch.utils.data import Dataset
 
 
-def load_manifest_rows(
-    manifest_csv: str | Path,
-    split: str,
-    primary_only: bool = True,
-) -> list[dict[str, str]]:
-    rows: list[dict[str, str]] = []
+def validate_patient_rows(rows: list[dict[str, str]], context: str) -> None:
+    unresolved = []
+    identifiers = set()
+    for row in rows:
+        identifier = row["patient_id"]
+        if not identifier or identifier in identifiers:
+            raise ValueError(f"Duplicate or missing patient ID: {identifier}")
+        identifiers.add(identifier)
+        labels = [row.get(name) for name in ("ypT0N0", "ypT0", "ypN0")]
+        if (row.get("label_review_required") != "0" or not row.get("pathology_review_id", "").strip()
+                or any(value not in {"0", "1"} for value in labels)
+                or int(labels[0]) != int(labels[1]) * int(labels[2])):
+            unresolved.append(identifier)
+    if unresolved:
+        raise ValueError(f"Unresolved pathology adjudication ({context}): {', '.join(unresolved)}")
+
+
+def load_manifest_rows(manifest_csv: str | Path, split: str, primary_only: bool = True) -> list[dict[str, str]]:
     with Path(manifest_csv).open(encoding="utf-8", newline="") as handle:
-        for row in csv.DictReader(handle):
-            if row.get("split") != split:
-                continue
-            if primary_only and row.get("primary_eligible", "1") != "1":
-                continue
-            if not row.get("ypT0N0") or not row.get("ypT0") or not row.get("ypN0"):
-                raise ValueError(f"Missing required endpoint label for patient {row.get('patient_id', '')}")
-            rows.append(row)
+        rows = [row for row in csv.DictReader(handle) if row.get("split") == split
+                and (not primary_only or row.get("primary_eligible") == "1")]
     if not rows:
         raise ValueError(f"No patients found for split={split}")
+    validate_patient_rows(rows, split)
     return rows
 
 
@@ -64,6 +71,7 @@ class PatientCacheDataset(Dataset):
     ):
         if rows is not None:
             self.rows = list(rows)
+            validate_patient_rows(self.rows, "dataset")
         elif manifest_csv is not None and split is not None:
             self.rows = load_manifest_rows(manifest_csv, split, primary_only=primary_only)
         else:
@@ -78,6 +86,8 @@ class PatientCacheDataset(Dataset):
         row = self.rows[index]
         cache_path = Path(row["cache_file"])
         payload = torch.load(cache_path, map_location="cpu", weights_only=False)
+        if payload.get("patient_id") != row["patient_id"] or "audit" not in payload:
+            raise ValueError(f"Mismatched or legacy cache for {row['patient_id']}; rebuild using prepare_cache.py")
         yp_t0 = float(row["ypT0"])
         yp_n0 = float(row["ypN0"])
         pattern = int(2 * (1 - int(yp_t0)) + (1 - int(yp_n0)))

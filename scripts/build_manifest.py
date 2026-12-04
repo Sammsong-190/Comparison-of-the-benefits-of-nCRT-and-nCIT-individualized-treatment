@@ -18,8 +18,9 @@ def main() -> None:
     parser.add_argument("--output", required=True)
     parser.add_argument("--cache-dir", required=True)
     parser.add_argument("--cutoff", default="2021-12-31")
+    parser.add_argument("--adjudications", help="Local signed CSV: patient_id,final_ypT_stage,final_ypN_stage,pathology_review_id")
     args = parser.parse_args()
-    rows = build_manifest(args.labels_csv, args.image_dir, args.cutoff)
+    rows = build_manifest(args.labels_csv, args.image_dir, args.cutoff, args.adjudications)
     cache_dir = Path(args.cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     for row in rows:

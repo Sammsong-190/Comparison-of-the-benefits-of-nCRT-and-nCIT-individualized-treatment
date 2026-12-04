@@ -11,7 +11,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from escc_ai.nrrd import geometry_signature, read_nrrd, spacing_xyz
+from escc_ai.nrrd import require_same_grid, read_nrrd, spacing_xyz
 
 
 def main() -> None:
@@ -27,7 +27,9 @@ def main() -> None:
             issues = []
             image, image_header = read_nrrd(row["image_file"])
             mask, mask_header = read_nrrd(row["seg_file"])
-            if image.shape != mask.shape or geometry_signature(image_header)[:2] != geometry_signature(mask_header)[:2]:
+            try:
+                require_same_grid(image_header, mask_header)
+            except ValueError:
                 issues.append("geometry_mismatch")
             mask_bool = mask > 0
             voxel_volume_ml = np.prod(spacing_xyz(image_header)) / 1000.0

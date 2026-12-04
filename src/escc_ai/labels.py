@@ -18,14 +18,6 @@ def _first_text(row: dict[str, str], keys: tuple[str, ...]) -> str:
     return ""
 
 
-def _contains_text(row: dict[str, str], token: str) -> str:
-    token = token.casefold()
-    for key, value in row.items():
-        if token in key.casefold() and (value or "").strip():
-            return (value or "").strip()
-    return ""
-
-
 def _int(row: dict[str, str], key: str) -> int | None:
     value = _text(row, key)
     try:
@@ -76,10 +68,6 @@ def _r0(row: dict[str, str]) -> int | None:
     return None
 
 
-def _normalized(value: str) -> str:
-    return re.sub(r"\s+", "", value).upper()
-
-
 def _has_cap_t0_conflict(cap: str, yp_t: int | None) -> int:
     if not cap or yp_t is None:
         return 0
@@ -87,27 +75,51 @@ def _has_cap_t0_conflict(cap: str, yp_t: int | None) -> int:
     return int(cap_is_zero != (yp_t == 0))
 
 
-def build_manifest(labels_csv: str | Path, image_dir: str | Path, cutoff: str) -> list[dict[str, str]]:
+def build_manifest(labels_csv: str | Path, image_dir: str | Path, cutoff: str,
+                   adjudications: str | Path | None = None) -> list[dict[str, str]]:
     cutoff_date = dt.date.fromisoformat(cutoff)
     image_dir = Path(image_dir)
     rows: list[dict[str, str]] = []
+    reviews = {}
+    seen = set()
+    if adjudications:
+        with Path(adjudications).open(encoding="utf-8-sig", newline="") as handle:
+            for review in csv.DictReader(handle):
+                identifier = review["patient_id"].strip().zfill(3)
+                if identifier in reviews or identifier == "000":
+                    raise ValueError(f"Duplicate or missing adjudication ID: {identifier}")
+                reviews[identifier] = review
     with Path(labels_csv).open(encoding="utf-8-sig", newline="") as handle:
         for source_row_number, source in enumerate(csv.DictReader(handle), start=2):
             patient_id = _first_text(source, ("脱敏ID", "patient_id", "ID", "病例号")).zfill(3)
             if not patient_id or patient_id == "000":
                 raise ValueError(f"Missing patient identifier at source row {source_row_number}")
+            if patient_id in seen:
+                raise ValueError(f"Duplicate patient ID: {patient_id}")
+            seen.add(patient_id)
             start_date = _date_from_keys(source, ("新辅助治疗开始时间", "treatment_start", "治疗开始时间"))
             yp_t = _stage(source, ("ypT_stage", "ypT", "ypT分期", "术后T分期"))
             yp_n = _stage(source, ("ypN_stage", "ypN", "ypN分期", "术后N分期"))
             c_n = _stage(source, ("cN", "cN_stage", "临床N分期"))
             c_m = _stage(source, ("cM", "cM_stage", "临床M分期"))
             cap_trg = _first_text(source, ("病例退缩分级（CAP）", "CAP_TRG", "CAP", "TRG"))
-            be = _contains_text(source, "BE")
-            bi = _contains_text(source, "BI")
-            bl = _contains_text(source, "BL")
-            be_bi_bl = [_normalized(value) for value in (be, bi, bl) if value]
-            be_bi_bl_conflict = int(len(be_bi_bl) >= 2 and len(set(be_bi_bl)) > 1)
+            be = _first_text(source, ("术后总病理评估", "BE"))
+            bi = _first_text(source, ("ypT_stage", "BI"))
+            bl = _first_text(source, ("ypN_stage", "BL"))
+            if bi and yp_t is None:
+                yp_t = _stage(source, ("BI",))
+            if bl and yp_n is None:
+                yp_n = _stage(source, ("BL",))
+            be_bi_bl_conflict = int(be not in {"0", "0.0", "1", "1.0"} or yp_t is None or
+                                    yp_n is None or int(float(be)) != int(yp_t == 0 and yp_n == 0))
             cap_yp_t0_conflict = _has_cap_t0_conflict(cap_trg, yp_t)
+            review = reviews.get(patient_id, {})
+            review_id = _text(review, "pathology_review_id")
+            if review:
+                final_t, final_n = (_text(review, key) for key in ("final_ypT_stage", "final_ypN_stage"))
+                if not review_id or final_t not in {"0", "1", "2", "3", "4"} or final_n not in {"0", "1", "2", "3"}:
+                    raise ValueError(f"Incomplete pathology adjudication: {patient_id}")
+                yp_t, yp_n = int(final_t), int(final_n)
             pattern = ""
             if yp_t is not None and yp_n is not None:
                 pattern = (
@@ -148,9 +160,12 @@ def build_manifest(labels_csv: str | Path, image_dir: str | Path, cutoff: str) -
                 "BL_raw": bl,
                 "BE_BI_BL_conflict": str(be_bi_bl_conflict),
                 "CAP_ypT0_conflict": str(cap_yp_t0_conflict),
-                "label_review_required": str(int(be_bi_bl_conflict or cap_yp_t0_conflict)),
+                "pathology_review_id": review_id,
+                "label_review_required": str(int(not review_id)),
             }
             rows.append(row)
+    if reviews.keys() - seen:
+        raise ValueError(f"Adjudication IDs absent from cohort: {sorted(reviews.keys() - seen)}")
     return rows
 
 
